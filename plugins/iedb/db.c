@@ -302,7 +302,7 @@ int db_open(void){
     	return -1;
 	}
 
-	rc = sqlite3_prepare_v2(sqlite3_db,"INSERT INTO tsindex (did,start,end,pos,max_fid,row_num) VALUES (?1,?2,?3, ?4, ?5, ?6)",-1, &pInsertTsIndexStmt, 0);
+	rc = sqlite3_prepare_v2(sqlite3_db,"INSERT OR REPLACE INTO tsindex (did,start,end,pos,max_fid,row_num) VALUES (?1,?2,?3, ?4, ?5, ?6)",-1, &pInsertTsIndexStmt, 0);
 	if( rc != SQLITE_OK  || pInsertTsIndexStmt == NULL){
 		mosquitto_log_printf(MOSQ_LOG_ERR, "pInsertTsIndexStmt error: %s\n", sqlite3_errmsg(sqlite3_db));
     	return -1;
