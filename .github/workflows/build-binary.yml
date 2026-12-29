@@ -65,15 +65,15 @@ jobs:
         export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/lib"
         mkdir -p /tmp/iedbdata /tmp/www && chmod 777 /tmp/iedbdata
         cat > /tmp/smoke.conf <<EOF
-user root
-listener 1883
-allow_anonymous true
-plugin ${GITHUB_WORKSPACE}/plugins/iedb/iedb.so
-plugin_opt_iedb_dir /tmp/iedbdata
-listener 8080
-protocol websockets
-http_dir /tmp/www
-EOF
+        user root
+        listener 1883
+        allow_anonymous true
+        plugin ${GITHUB_WORKSPACE}/plugins/iedb/iedb.so
+        plugin_opt_iedb_dir /tmp/iedbdata
+        listener 8080
+        protocol websockets
+        http_dir /tmp/www
+        EOF
         ./src/mosquitto -c /tmp/smoke.conf > /tmp/broker.log 2>&1 &
         BROKER=$!
         sleep 3
