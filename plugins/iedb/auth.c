@@ -62,7 +62,9 @@ int check_hmac_sha256(const char* clinet_id, const char* username, const char* p
     if(p == NULL)
     	return -1;
     int client_id_len = p - clinet_id;
-    int timestamp_len = strlen(clinet_id) - client_id_len - 47;
+    int timestamp_len = (int)strlen(clinet_id) - client_id_len - 47;
+    if(timestamp_len < 0)
+        return -1;
 
     char msg[256];
     snprintf(msg,256,"clientId%.*sdevicename%sproductkey%stimestamp%.*s",client_id_len,clinet_id,username,username,timestamp_len,p+46);
@@ -116,7 +118,7 @@ int check_hmac_sha256(const char* clinet_id, const char* username, const char* p
         hex[j*2+1] = cset[(digest[j]&0xF)];
     }
 
-    if(memcmp_const(password, hex, SHA256_BLOCK_SIZE)){
+    if(memcmp_const(password, hex, HASH_PASSWORD_LEN)){
     	mosquitto_log_printf(MOSQ_LOG_ERR, "PASSWORD Error:.");
     	return -1;
     }

@@ -91,6 +91,18 @@ for off, val in samples:
     time.sleep(0.1)
 ok("8 samples published via MQTT")
 
+# a password matching only the first 32 hex chars of the HMAC must be rejected
+bad_pw = password[:32] + ("0" * 32 if password[32:] != "0" * 32 else "1" * 32)
+r = subprocess.run([pub, "-h", "127.0.0.1", "-i", clientid,
+                    "-u", username, "-P", bad_pw,
+                    "-t", "/edge/property/gw001/post",
+                    "-m", json.dumps([{"dn": "sensor1", "time": BASE + 700,
+                                       "properties": {"temp": 99}}])],
+                   env=env, capture_output=True, timeout=10)
+if r.returncode == 0:
+    fail("HMAC check accepted a password with only the first 32 hex chars correct")
+ok("HMAC check verifies the full 64 hex chars")
+
 # ---------- 4. TSAGGQUERY: boundary-aligned timestamps + exact averages ----------
 url = "http://127.0.0.1:8080/TSAGGQUERY/%d/%d/sensor1/avg(temp,300,300)" % (BASE, BASE + 700)
 body = json.loads(urllib.request.urlopen(url, timeout=10).read())
@@ -253,7 +265,132 @@ if not rows or rows[0].get("f1") != 4 or rows[0].get("f2") != -6:
     fail("TSDIFFQUERY all-fields form field names wrong: %s" % rows)
 ok("TSDIFFQUERY all-fields form keeps distinct field names: %s" % rows[0])
 
-# ---------- 7. cleanup ----------
+# ---------- 7. review regressions (crashes / SQL / auth / validation) ----------
+import sqlite3
+
+def http_get(path):
+    try:
+        r = urllib.request.urlopen("http://127.0.0.1:8080" + path, timeout=10)
+        return r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+
+def http_post(path, content):
+    boundary = "----iedbverifyboundary"
+    body = ("--%s\r\n"
+            "Content-Disposition: form-data; name=\"content\"\r\n\r\n"
+            "%s\r\n"
+            "--%s--\r\n" % (boundary, content, boundary)).encode()
+    req = urllib.request.Request("http://127.0.0.1:8080" + path,
+                                 data=body, method="POST")
+    req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
+    try:
+        r = urllib.request.urlopen(req, timeout=10)
+        return r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+
+def sqlite_rows(query):
+    db = sqlite3.connect("/tmp/iedbdata/iedb.db")
+    try:
+        return db.execute(query).fetchall()
+    finally:
+        db.close()
+
+# TSFLQUERY with a field that doesn't exist on the device (empty field list)
+status, body = http_get("/TSFLQUERY/%d/%d/csv_lf/nofield" % (BASE + 600, BASE + 900))
+if status != 200:
+    fail("TSFLQUERY with unknown field returned %s: %s" % (status, body))
+if broker.poll() is not None:
+    fail("broker died on TSFLQUERY with unknown field")
+ok("TSFLQUERY unknown field returns an empty result without crashing")
+
+# TSAGGQUERY with an over-long aggregate token (was a stack buffer overflow)
+status, body = http_get("/TSAGGQUERY/%d/%d/csv_lf/%s"
+                        % (BASE + 600, BASE + 900, "x" * 300 + "(f1,60,60)"))
+if status != 200 or broker.poll() is not None:
+    fail("TSAGGQUERY over-long aggregate token failed: %s %s" % (status, body))
+ok("TSAGGQUERY over-long aggregate name is rejected safely")
+
+# CSV row with more columns than the header (was a heap out-of-bounds read)
+resp = upload_csv("csv_extra_cols", "ts,f1\n%d,1,2,3,4,5,6,7,8,9,10\n" % (BASE + 700))
+if resp.get("csv_extra_cols") != "Upload successfully!":
+    fail("CSV with extra columns unexpected response: %s" % resp)
+url = "http://127.0.0.1:8080/TSQUERY/%d/%d/csv_extra_cols" % (BASE + 600, BASE + 900)
+rows = json.loads(urllib.request.urlopen(url, timeout=10).read()).get("csv_extra_cols") or []
+if len(rows) != 1 or rows[0]["Fields"].get("f1") != 1:
+    fail("CSV with extra columns produced wrong rows: %s" % rows)
+if broker.poll() is not None:
+    fail("broker died on CSV row with extra columns")
+ok("CSV row with more columns than the header is truncated safely")
+
+# TSADDRULE / TSDELRULE must persist to / delete from the rule table
+http_get("/TSADDRULE/csv_lf/avg(f1,60,60)")
+if ("csv_lf", "avg(f1,60,60)") not in sqlite_rows("SELECT dname, func FROM rule"):
+    fail("TSADDRULE did not persist the rule")
+http_get("/TSDELRULE/csv_lf/avg(f1,60,60)")
+if ("csv_lf", "avg(f1,60,60)") in sqlite_rows("SELECT dname, func FROM rule"):
+    fail("TSDELRULE did not delete the rule")
+ok("TSADDRULE/TSDELRULE persist and delete rules in the database")
+
+# TSSCAN over deeply nested device names (was: outer rax iterator stopped mid-loop)
+for i in range(1, 41):
+    http_get("/NEWDEVICE/" + "a" * i)
+status, body = http_get("/TSSCAN/*/*/0/0/100")
+if status != 200 or broker.poll() is not None:
+    fail("TSSCAN over nested device names failed: %s %s" % (status, body))
+ok("TSSCAN over deeply nested device names")
+
+# aggregation where alignment < bucket duration must be accepted (was skipped)
+resp = upload_csv("csv_agg_align", "ts,f1\n%d,10\n%d,20\n" % (BASE, BASE + 300))
+if resp.get("csv_agg_align") != "Upload successfully!":
+    fail("upload (csv_agg_align) unexpected response: %s" % resp)
+url = ("http://127.0.0.1:8080/TSAGGQUERY/%d/%d/csv_agg_align/avg(f1,300,60)"
+       % (BASE - 300, BASE + 400))
+rows = json.loads(urllib.request.urlopen(url, timeout=10).read()).get("csv_agg_align") or []
+if not rows or rows[0]["Timestamp"] != BASE - 240:
+    fail("TSAGGQUERY with alignment < bucket returned unexpected rows: %s" % rows)
+ok("TSAGGQUERY accepts alignment < bucket duration: %s" % rows)
+
+# dynsec HTTP admin endpoints: create/persist and delete without crashing
+status, body = http_post("/role/create", json.dumps({"rolename": "r1"}))
+if status != 200 or '"SUCCESS"' not in body:
+    fail("role/create failed: %s %s" % (status, body))
+status, body = http_post("/user/createClient", json.dumps({"username": "alice"}))
+if status != 200 or '"SUCCESS"' not in body:
+    fail("user/createClient failed: %s %s" % (status, body))
+status, body = http_post("/user/createClient",
+                         json.dumps({"username": "bob",
+                                     "roles": [{"rolename": "r1", "priority": 1}]}))
+if status != 200 or '"SUCCESS"' not in body:
+    fail("user/createClient with roles failed: %s %s" % (status, body))
+status, body = http_post("/group/createGroup", json.dumps({"groupname": "g1"}))
+if status != 200 or '"SUCCESS"' not in body:
+    fail("group/createGroup failed: %s %s" % (status, body))
+if broker.poll() is not None:
+    fail("broker died on dynsec admin commands")
+if ("r1",) not in sqlite_rows("SELECT rolename FROM roles"):
+    fail("role was not persisted")
+users = sqlite_rows("SELECT username FROM users")
+if ("alice",) not in users or ("bob",) not in users:
+    fail("users were not persisted: %s" % users)
+if ("g1",) not in sqlite_rows("SELECT groupname FROM groups"):
+    fail("group was not persisted")
+if ("bob", "r1") not in sqlite_rows(
+        "SELECT u.username, r.rolename FROM user_role ur "
+        "JOIN users u ON u.id=ur.uid JOIN roles r ON r.id=ur.rid"):
+    fail("user_role was not persisted")
+status, body = http_get("/role/list")
+if status != 200:
+    fail("GET /role/list returned HTTP %s" % status)
+status, body = http_post("/user/deleteClient", json.dumps({"username": "alice"}))
+if status != 200 or '"SUCCESS"' not in body:
+    fail("user/deleteClient failed: %s %s" % (status, body))
+if ("alice",) in sqlite_rows("SELECT username FROM users"):
+    fail("user/deleteClient did not remove the users row")
+ok("dynsec HTTP admin commands persist and delete correctly")
+
+# ---------- 8. cleanup ----------
 broker.terminate()
 broker.wait(timeout=5)
 print("ALL_VERIFICATIONS_PASSED")

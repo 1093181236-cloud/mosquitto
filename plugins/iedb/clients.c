@@ -280,45 +280,51 @@ int db_client_init(void){
 }
 
 int db_insert_user(struct dynsec__client *client){
-	char *zErrMsg = 0;
-	int  rc;
-	char sql[256];
-	if(client->clientid == NULL && client->text_name == NULL&& client->text_description == NULL )
-		snprintf(sql,255,"INSERT INTO users (id,username,disabled) VALUES (%lld,%s,%d)",client->id,client->username,client->disabled);
-	else if(client->text_name == NULL&& client->text_description == NULL )
-		snprintf(sql,255,"INSERT INTO users (id,username,disabled,clientid) VALUES (%lld,%s,%d,%s)",client->id,client->username,client->disabled,client->clientid);
-	else if(client->text_name == NULL&& client->clientid == NULL )
-		snprintf(sql,255,"INSERT INTO users (id,username,disabled,text_description) VALUES (%lld,%s,%d,%s)",client->id,client->username,client->disabled,client->text_description);
-	else if(client->clientid == NULL&& client->text_description == NULL )
-		snprintf(sql,255,"INSERT INTO users (id,username,disabled,text_name) VALUES (%lld,%s,%d,%s)",client->id,client->username,client->disabled,client->text_name);
-	else if(client->clientid == NULL)
-		snprintf(sql,255,"INSERT INTO users (id,username,disabled,text_name,text_description) VALUES (%lld,%s,%d,%s,%s)",client->id,client->username,client->disabled,client->text_name,client->text_description);
-	else if(client->text_name == NULL)
-		snprintf(sql,255,"INSERT INTO users (id,username,disabled,clientid,text_description) VALUES (%lld,%s,%d,%s,%s)",client->id,client->username,client->disabled,client->clientid,client->text_description);
-	else if(client->text_description == NULL )
-		snprintf(sql,255,"INSERT INTO users (id,username,disabled,clientid,text_name) VALUES (%lld,%s,%d,%s,%s)",client->id,client->username,client->disabled,client->clientid,client->text_name);
-	else
-		snprintf(sql,255,"INSERT INTO users (id,username,disabled,clientid,text_name,text_description) VALUES (%lld,%s,%d,%s,%s,%s)",client->id,client->username,client->disabled,client->clientid,client->text_name,client->text_description);
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_user SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+	sqlite3_stmt *stmt = NULL;
+	int rc;
+	rc = sqlite3_prepare_v2(sqlite3_db, "INSERT INTO users (id,username,clientid,text_name,text_description,disabled) VALUES (?1,?2,?3,?4,?5,?6)", -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_user SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
 	}
-	return rc;
+	sqlite3_bind_int64(stmt, 1, client->id);
+	sqlite3_bind_text(stmt, 2, client->username, -1, SQLITE_STATIC);
+	if(client->clientid)
+		sqlite3_bind_text(stmt, 3, client->clientid, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 3);
+	if(client->text_name)
+		sqlite3_bind_text(stmt, 4, client->text_name, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 4);
+	if(client->text_description)
+		sqlite3_bind_text(stmt, 5, client->text_description, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 5);
+	sqlite3_bind_int(stmt, 6, client->disabled ? 1 : 0);
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_user SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 int db_delete_user(unsigned long long uid){
-	char *zErrMsg = 0;
-	int  rc;
-	char sql[256];
-	snprintf(sql,255,"DELETE FROM users WHERE uid=%lld",uid);
-
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_delete_user SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+	sqlite3_stmt *stmt = NULL;
+	int rc;
+	rc = sqlite3_prepare_v2(sqlite3_db, "DELETE FROM users WHERE id=?1", -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_delete_user SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
 	}
-	return rc;
+	sqlite3_bind_int64(stmt, 1, uid);
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_delete_user SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 int db_disable_user(unsigned long long uid,bool disabled){
@@ -336,33 +342,40 @@ int db_disable_user(unsigned long long uid,bool disabled){
 }
 
 int db_set_user(unsigned long long uid,char* clientid,char* text_name,char* text_description){
-	char *zErrMsg = 0;
-	int  rc;
+	sqlite3_stmt *stmt = NULL;
 	char sql[256];
+	const char *cols[3];
+	const char *vals[3];
+	size_t pos = 0;
+	int rc, i, n = 0;
+
 	if(clientid == NULL && text_name == NULL && text_description == NULL)
-		return 0;
-	else if(text_name == NULL && text_description == NULL)
-		snprintf(sql,255,"UPDATE users SET clientid = %s WHERE id = %lld",clientid,uid);
-	else if(clientid == NULL  && text_description == NULL)
-		snprintf(sql,255,"UPDATE users SET text_name = %s WHERE id = %lld",text_name,uid);
-	else if(clientid == NULL && text_name == NULL)
-		snprintf(sql,255,"UPDATE users SET text_description = %s WHERE id = %lld",text_description,uid);
+		return SQLITE_OK;
 
-	else if(clientid == NULL)
-		snprintf(sql,255,"UPDATE users SET text_name = %s, text_description = %s WHERE id = %lld",text_name,text_description,uid);
-	else if(text_name == NULL)
-		snprintf(sql,255,"UPDATE users SET clientid = %s, text_description = %s WHERE id = %lld",clientid,text_description,uid);
-	else if(text_description == NULL)
-		snprintf(sql,255,"UPDATE users SET clientid = %s, text_name = %s WHERE id = %lld",clientid,text_name,uid);
-	else
-		snprintf(sql,255,"UPDATE users SET clientid = %s, text_name = %s text_description = %s, WHERE id = %lld",clientid,text_name,text_description,uid);
+	if(clientid){ cols[n] = "clientid"; vals[n] = clientid; n++; }
+	if(text_name){ cols[n] = "text_name"; vals[n] = text_name; n++; }
+	if(text_description){ cols[n] = "text_description"; vals[n] = text_description; n++; }
 
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_disable_user SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+	pos += (size_t)snprintf(sql + pos, sizeof(sql) - pos, "UPDATE users SET ");
+	for(i = 0; i < n; i++){
+		pos += (size_t)snprintf(sql + pos, sizeof(sql) - pos, "%s%s = ?%d", i ? ", " : "", cols[i], i + 1);
 	}
-	return rc;
+	snprintf(sql + pos, sizeof(sql) - pos, " WHERE id = ?%d", n + 1);
+
+	rc = sqlite3_prepare_v2(sqlite3_db, sql, -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_set_user SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
+	}
+	for(i = 0; i < n; i++)
+		sqlite3_bind_text(stmt, i + 1, vals[i], -1, SQLITE_STATIC);
+	sqlite3_bind_int64(stmt, n + 1, uid);
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_set_user SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 int db_insert_user_group(unsigned long long uid,unsigned long long gid,int priority){
@@ -595,7 +608,7 @@ int dynsec_clients__process_create(cJSON *j_responses, cJSON *command)
 
 	struct dynsec__rolelist *rolelist, *rolelist_tmp;
 	HASH_ITER(hh, client->rolelist, rolelist, rolelist_tmp){
-		db_insert_user_role(client->id,rolelist->role->id,grouplist->priority);
+		db_insert_user_role(client->id,rolelist->role->id,rolelist->priority);
 	}
 
 	cJSON_AddStringToObject(j_responses,"info","SUCCESS");
@@ -1308,11 +1321,13 @@ int clientCommand(int argc,char** argv,cJSON** j_responses){
     j_tree = cJSON_CreateObject();
     if (argc < 1) {
     	cJSON_AddStringToObject(j_tree,"error","Unknown sub command");
+        *j_responses = j_tree;
         return 0;
     }
 
     if (argc < 2) {
     	cJSON_AddStringToObject(j_tree,"info","Unknown command content");
+        *j_responses = j_tree;
         return 0;
     }
 

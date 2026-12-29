@@ -321,17 +321,24 @@ int db_role_init(void){
 }
 
 int db_insert_acl(unsigned long long rid,char* topic,char* acltype,int priority, int allow){
-	char *zErrMsg = 0;
-	int  rc;
-	char sql[256];
-	snprintf(sql,255,"INSERT INTO acls (rid,topic,acltype,priority,allow) VALUES (%lld,%s,%s,%d,%d)",rid,topic,acltype,priority,allow);
-
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_acl SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+	sqlite3_stmt *stmt = NULL;
+	int rc;
+	rc = sqlite3_prepare_v2(sqlite3_db, "INSERT INTO acls (rid,topic,acltype,priority,allow) VALUES (?1,?2,?3,?4,?5)", -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_acl SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
 	}
-	return rc;
+	sqlite3_bind_int64(stmt, 1, rid);
+	sqlite3_bind_text(stmt, 2, topic, -1, SQLITE_STATIC);
+	sqlite3_bind_text(stmt, 3, acltype, -1, SQLITE_STATIC);
+	sqlite3_bind_int(stmt, 4, priority);
+	sqlite3_bind_int(stmt, 5, allow ? 1 : 0);
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_acl SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 int db_insert_role_acls(struct dynsec__role *role){
@@ -364,39 +371,64 @@ int db_insert_role_acls(struct dynsec__role *role){
 }
 
 int db_insert_role(struct dynsec__role* role){
-	char *zErrMsg = 0;
-	int  rc;
-	char sql[256];
-	if(role->text_name == NULL && role->text_description == NULL)
-		snprintf(sql,255,"INSERT INTO roles (id,rolename) VALUES (%lld,%s)",role->id,role->rolename);
-	else if(role->text_name == NULL)
-		snprintf(sql,255,"INSERT INTO roles (id,rolename,text_description) VALUES (%lld,%s,%s)",role->id,role->rolename,role->text_description);
-	else if(role->text_description == NULL)
-		snprintf(sql,255,"INSERT INTO roles (id,rolename,text_name) VALUES (%lld,%s,%s)",role->id,role->rolename,role->text_name);
-	else
-		snprintf(sql,255,"INSERT INTO roles (id,rolename,text_name,text_description) VALUES (%lld,%s,%s,%s)",role->id,role->rolename,role->text_name,role->text_description);
-
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_role,SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+	sqlite3_stmt *stmt = NULL;
+	int rc;
+	rc = sqlite3_prepare_v2(sqlite3_db, "INSERT INTO roles (id,rolename,text_name,text_description) VALUES (?1,?2,?3,?4)", -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_role SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
 	}
-
-	return rc;
+	sqlite3_bind_int64(stmt, 1, role->id);
+	sqlite3_bind_text(stmt, 2, role->rolename, -1, SQLITE_STATIC);
+	if(role->text_name)
+		sqlite3_bind_text(stmt, 3, role->text_name, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 3);
+	if(role->text_description)
+		sqlite3_bind_text(stmt, 4, role->text_description, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 4);
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_role SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 int db_set_role(unsigned long long id, char* text_name, char* text_description){
-	char *zErrMsg = 0;
-	int  rc;
+	sqlite3_stmt *stmt = NULL;
 	char sql[256];
-	snprintf(sql,255,"UPDATE roles SET text_name = %s,text_description = %s WHERE id = %lld",text_name,text_description,id);
+	const char *cols[2];
+	const char *vals[2];
+	size_t pos = 0;
+	int rc, i, n = 0;
 
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_set_role,SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+	if(text_name){ cols[n] = "text_name"; vals[n] = text_name; n++; }
+	if(text_description){ cols[n] = "text_description"; vals[n] = text_description; n++; }
+	if(n == 0)
+		return SQLITE_OK;
+
+	pos += (size_t)snprintf(sql + pos, sizeof(sql) - pos, "UPDATE roles SET ");
+	for(i = 0; i < n; i++){
+		pos += (size_t)snprintf(sql + pos, sizeof(sql) - pos, "%s%s = ?%d", i ? ", " : "", cols[i], i + 1);
 	}
-	return rc;
+	snprintf(sql + pos, sizeof(sql) - pos, " WHERE id = ?%d", n + 1);
+
+	rc = sqlite3_prepare_v2(sqlite3_db, sql, -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_set_role SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
+	}
+	for(i = 0; i < n; i++)
+		sqlite3_bind_text(stmt, i + 1, vals[i], -1, SQLITE_STATIC);
+	sqlite3_bind_int64(stmt, n + 1, id);
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_set_role SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 int db_delete_role(unsigned long long id){
@@ -438,23 +470,39 @@ int db_delete_role(unsigned long long id){
 }
 
 int db_delete_acl(unsigned long long rid,char* topic,char* acltype){
-	char *zErrMsg = 0;
-	int  rc;
-	char sql[256];
+	sqlite3_stmt *stmt = NULL;
+	const char *sql;
+	int rc;
+
 	if(topic == NULL && acltype == NULL)
-		snprintf(sql,255,"DELETE FROM acls WHERE rid=%lld",rid);
+		sql = "DELETE FROM acls WHERE rid=?1";
+	else if(topic != NULL && acltype != NULL)
+		sql = "DELETE FROM acls WHERE rid=?1 AND topic=?2 AND acltype=?3";
 	else if(topic != NULL)
-		snprintf(sql,255,"DELETE FROM acls WHERE rid=%lld AND topic=%s",rid,topic);
-	else if(acltype != NULL)
-		snprintf(sql,255,"DELETE FROM acls WHERE rid=%lld AND acltype=%s",rid,acltype);
+		sql = "DELETE FROM acls WHERE rid=?1 AND topic=?2";
 	else
-		snprintf(sql,255,"DELETE FROM acls WHERE rid=%lld AND topic=%s and acltype=%s",rid,topic,acltype);
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_delete_acl,SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+		sql = "DELETE FROM acls WHERE rid=?1 AND acltype=?2";
+
+	rc = sqlite3_prepare_v2(sqlite3_db, sql, -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_delete_acl SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
 	}
-	return rc;
+	sqlite3_bind_int64(stmt, 1, rid);
+	if(topic && acltype){
+		sqlite3_bind_text(stmt, 2, topic, -1, SQLITE_STATIC);
+		sqlite3_bind_text(stmt, 3, acltype, -1, SQLITE_STATIC);
+	}else if(topic){
+		sqlite3_bind_text(stmt, 2, topic, -1, SQLITE_STATIC);
+	}else if(acltype){
+		sqlite3_bind_text(stmt, 2, acltype, -1, SQLITE_STATIC);
+	}
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_delete_acl SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 /******************************************************************************************/
@@ -585,6 +633,8 @@ int dynsec_roles__process_create(cJSON *j_responses, cJSON *command)
 		cJSON_AddStringToObject(j_responses,"info","SUCCESS");
 		return MOSQ_ERR_SUCCESS;
 	}
+	cJSON_AddStringToObject(j_responses,"info","Internal error");
+	rc = MOSQ_ERR_UNKNOWN;
 
 error:
 	if(role){
@@ -1106,11 +1156,13 @@ int roleCommand(int argc,char** argv,cJSON** j_responses){
 	}
     if (argc < 1) {
     	cJSON_AddStringToObject(j_tree,"error","Unknown sub command");
+        *j_responses = j_tree;
         return 0;
     }
 
     if (argc < 2) {
     	cJSON_AddStringToObject(j_tree,"info","Unknown command content");
+        *j_responses = j_tree;
         return 0;
     }
 

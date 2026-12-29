@@ -105,6 +105,7 @@ void fieldFree(void* p){
 void freeDevice(void *p) {
 	device *d = p;
     raxFreeWithCallback(d->fields,(void(*)(void*))fieldFree);
+    mosquitto_free(d->mqtt_username);
     mosquitto_free(d);
 }
 
@@ -268,9 +269,13 @@ void deviceSaveToDisk(device* d){
 		saveContext->curDataFp = NULL;
 	}
 
-	if(saveContext->curFileTimestamp != fileTimestamp){
+	if(saveContext->curFileTimestamp != fileTimestamp || saveContext->curDataFp == NULL){
 		snprintf(dbPathName,128,"%s/%" PRIu64 ".data",iedb_dir,fileTimestamp);
 		saveContext->curDataFp = prepareFileHandle(saveContext->curDataFp,dbPathName);
+		if(saveContext->curDataFp == NULL){
+			mosquitto_log_printf(MOSQ_LOG_WARNING,"Failed to save tsdb data for device %lld, %d rows dropped",d->id,row_num);
+			return;
+		}
 		saveContext->curFileTimestamp = fileTimestamp;
 	}
 
@@ -463,17 +468,18 @@ int tsAddGenericCommand(char* dn, timestamp_t t,cJSON *pps) {
     		mosquitto_free(device_name);
 
     	need_set_tag = 1;
-    	d->mqtt_username = username;
+    	d->mqtt_username = mosquitto_strdup(username);
     }else{
     	if(d->mqtt_username == NULL){
     		need_set_tag = 1;
-        	d->mqtt_username = username;
-    	}else if(d->mqtt_username != username){
-    		if(strcmp(d->mqtt_username,username) != 0){
-    			need_set_tag = 1;
-    		}
-    		d->mqtt_username = username;
+        	d->mqtt_username = mosquitto_strdup(username);
+    	}else if(strcmp(d->mqtt_username,username) != 0){
+    		need_set_tag = 1;
+    		mosquitto_free(d->mqtt_username);
+    		d->mqtt_username = mosquitto_strdup(username);
     	}
+    	if(device_name != dn)
+    		mosquitto_free(device_name);
     }
     if(need_set_tag){
     	char* sn = mosquitto_malloc(name_len+1);
@@ -638,6 +644,8 @@ int select_rule_callback(void *data, int argc, char **argv, char **azColName){
 	if(string2ll(next3+1,next4-next3-1,&timestampAlignment) == 0){
 		return 0;
 	}
+	bucketDuration *= 1000;
+	timestampAlignment *= 1000;
 	if(timestampAlignment < 60000 || timestampAlignment > bucketDuration){
 		return 0;
 	}
@@ -1085,7 +1093,7 @@ void tsQuery(char** argv,cJSON *j_device,timestamp_t startQueryTime,timestamp_t 
         		if(string2ll(next3+1,next4-next3-1,&timestampAlignment) == 0)
         			continue;
         		timestampAlignment *= 1000;
-        		if(timestampAlignment < 60000 || timestampAlignment < bucketDuration){
+        		if(timestampAlignment < 60000 || timestampAlignment > bucketDuration){
         			continue;
         		}
 
@@ -1503,6 +1511,9 @@ void tsFLQuery(char** argv,cJSON *j_device,timestamp_t startQueryTime,timestamp_
         }
     }
 
+    if(pFieldHead == NULL)
+        return;
+
     addReplyFiledFL(d,pFieldHead,startQueryTime,endQueryTime,ORDER_ASC);
     addReplyFiledFL(d,pFieldHead,startQueryTime,endQueryTime,ORDER_DESC);
 
@@ -1810,7 +1821,7 @@ int tsScanCommand(int argc,char** argv,cJSON** j_responses) {
             		break;
             	}
             }
-            raxStop(&ri);
+            raxStop(&rif);
 
             if(replyFieldlen != 0){
             	dcursor++;
@@ -2655,9 +2666,17 @@ int tsDiffQueryCommand(int argc,char** argv,cJSON** j_responses) {
     if(now < endQueryTime)
     	endQueryTime = now;
 
-    while(now - (ts_retention_hours+2)*60*60*1000 > startQueryTime){
-    	startQueryTime += period;
-    }
+	/* Do not go back further than the retention window. Compute the cutoff
+	 * with a saturation check first (timestamp_t is unsigned) and skip whole
+	 * periods at once instead of looping period by period. */
+	timestamp_t retention_ms = ts_retention_hours*60*60*1000ULL + 2ULL*60*60*1000ULL;
+	if(retention_ms < now){
+		timestamp_t cutoff = now - retention_ms;
+		if(startQueryTime < cutoff){
+			timestamp_t diff = cutoff - startQueryTime;
+			startQueryTime += ((diff + period - 1)/period)*period;
+		}
+	}
 
     //startQueryTime = startQueryTime - startQueryTime%period;
     //endQueryTime = endQueryTime - endQueryTime%period;
@@ -2787,6 +2806,8 @@ int parseTsdata(device* d,char* uplpad_buf){
 			    d->lastTimestamp = ts;
 			    parsed_rows++;
 			}else{
+				if(i >= fields_num)
+					break;
 				char* fvalue = field_start;
 				if(!all_fields[i]){
 					f = raxFind(d->fields,(unsigned char*)all_names[i],strlen(all_names[i]));
@@ -2812,8 +2833,6 @@ int parseTsdata(device* d,char* uplpad_buf){
 
 				if(strlen(fvalue) > 0){
 					bitmapSetBit(f->pCache->haveTimestamp,rowId);
-					f->lastTimestampPos = rowId;
-					f->lastTimestamp = ts;
 					if(f->type == FIELD_TYPE_BOOL){
 						if(strcasecmp(fvalue,"true") == 0){
 							f->flags &= ~FIELD_FLAG_LAST_NONE;
@@ -2860,7 +2879,7 @@ int parseTsdata(device* d,char* uplpad_buf){
 					}else if(f->type == FIELD_TYPE_SMALL_INT){
 						char* eptr;
 				        long long int v = strtoll(fvalue, &eptr, 10);
-				        if (eptr != '\0'){
+				        if (eptr == fvalue || *eptr != '\0'){
 				        	bitmapSetBit(f->pCache->isValueNone,rowId);
 				        }else if(f->flags & FIELD_FLAG_ACC){
 							f->pCache->sivalue[rowId] = (short)v;
@@ -2873,7 +2892,7 @@ int parseTsdata(device* d,char* uplpad_buf){
 					}else if(f->type == FIELD_TYPE_TING_INT){
 						char* eptr;
 				        long long int v = strtoll(fvalue, &eptr, 10);
-				        if (eptr != '\0'){
+				        if (eptr == fvalue || *eptr != '\0'){
 				        	bitmapSetBit(f->pCache->isValueNone,rowId);
 				        }else if(f->flags & FIELD_FLAG_ACC){
 							f->pCache->tivalue[rowId] = (char)v;
@@ -2886,7 +2905,7 @@ int parseTsdata(device* d,char* uplpad_buf){
 					}else if(f->type == FIELD_TYPE_INT){
 						char* eptr;
 				        long long int v = strtoll(fvalue, &eptr, 10);
-				        if (eptr != '\0'){
+				        if (eptr == fvalue || *eptr != '\0'){
 				        	bitmapSetBit(f->pCache->isValueNone,rowId);
 				        }else if(f->flags & FIELD_FLAG_ACC){
 							f->pCache->ivalue[rowId] = (int)v;
@@ -2899,7 +2918,7 @@ int parseTsdata(device* d,char* uplpad_buf){
 					}else if(f->type == FIELD_TYPE_BIG_INT){
 						char* eptr;
 				        long long int v = strtoll(fvalue, &eptr, 10);
-				        if (eptr != '\0'){
+				        if (eptr == fvalue || *eptr != '\0'){
 				        	bitmapSetBit(f->pCache->isValueNone,rowId);
 				        }else if(f->flags & FIELD_FLAG_ACC){
 							f->pCache->bivalue[rowId] = (int64_t)v;
@@ -2910,6 +2929,8 @@ int parseTsdata(device* d,char* uplpad_buf){
 							f->pCache->bivalue[rowId] = (int64_t)v;
 						}
 					}
+					f->lastTimestampPos = rowId;
+					f->lastTimestamp = ts;
 				}
 			}
 

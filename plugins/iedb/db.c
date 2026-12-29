@@ -400,8 +400,8 @@ int db_insert_field(char* field_name,long long id,long long did,timestamp_t ctim
 	return 0;
 }
 int db_insert_rule(char* dname,char* func){
-	sqlite3_bind_text(pInsertDeviceStmt, 1, dname, -1, SQLITE_STATIC);
-	sqlite3_bind_text(pInsertDeviceStmt, 2, func, -1, SQLITE_STATIC);
+	sqlite3_bind_text(pInsertRuleStmt, 1, dname, -1, SQLITE_STATIC);
+	sqlite3_bind_text(pInsertRuleStmt, 2, func, -1, SQLITE_STATIC);
 
 	if(sqlite3_step(pInsertRuleStmt) != SQLITE_DONE){
 		mosquitto_log_printf(MOSQ_LOG_ERR, "SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
@@ -412,8 +412,8 @@ int db_insert_rule(char* dname,char* func){
 
 
 int db_delete_rule(char* dname,char* func){
-	sqlite3_bind_text(pInsertDeviceStmt, 1, dname, -1, SQLITE_STATIC);
-	sqlite3_bind_text(pInsertDeviceStmt, 2, func, -1, SQLITE_STATIC);
+	sqlite3_bind_text(pDeleteRuleStmt, 1, dname, -1, SQLITE_STATIC);
+	sqlite3_bind_text(pDeleteRuleStmt, 2, func, -1, SQLITE_STATIC);
 
 	if(sqlite3_step(pDeleteRuleStmt) != SQLITE_DONE){
 		mosquitto_log_printf(MOSQ_LOG_ERR, "SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
@@ -425,7 +425,7 @@ int db_delete_rule(char* dname,char* func){
 int db_delete_device(long long id){
 	char *zErrMsg = 0;
 	int  rc;
-	char sql[128];
+	char sql[256];
 	snprintf(sql,255,"DELETE FROM device WHERE id=%lld",id);
 
 	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
@@ -464,7 +464,7 @@ int db_delete_tsindex(timestamp_t end){
 int db_delete_tsindex_by_device(long long did){
 	char *zErrMsg = 0;
 	int  rc;
-	char sql[128];
+	char sql[256];
 	snprintf(sql,255,"DELETE FROM tsindex WHERE did=%lld",did);
 
 	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
@@ -476,9 +476,13 @@ int db_delete_tsindex_by_device(long long did){
 }
 
 int handle_block_asc(queryContext* qc,selectIndexCallback* cb,sqlite3_stmt *pStmt,long long start,long long end,long long pos,long long max_fid,long long row_num,long long src_start,long long src_end){
-	long long dest_start,dest_end;
-	long long src_start2,src_end2;
-	if(sqlite3_step(pStmt)==SQLITE_ROW){
+	/* Iterative (the old recursive form recursed once per block in the result
+	 * set, which can overflow the stack on long range queries). */
+	while(1){
+		if(sqlite3_step(pStmt)!=SQLITE_ROW){
+			cb(qc,start,end,pos,max_fid,row_num,src_start,src_end);
+			return 0;
+		}
 		long long next_start,next_end,next_pos,next_max_fid,next_row_num;
 		next_start = sqlite3_column_int64(pStmt,0);
 		next_end = sqlite3_column_int64(pStmt,1);
@@ -486,51 +490,38 @@ int handle_block_asc(queryContext* qc,selectIndexCallback* cb,sqlite3_stmt *pStm
 		next_max_fid = sqlite3_column_int64(pStmt,3);
 		next_row_num = sqlite3_column_int64(pStmt,4);
 
-		if(next_start >= src_end){//no overlap
-			dest_start = src_start;
-			dest_end = src_end;
-			int rc = cb(qc,start,end,pos,max_fid,row_num,dest_start,dest_end);
-			if(rc == 0){
-				src_start2 = next_start;
-				src_end2 = next_end;
-				handle_block_asc(qc,cb,pStmt,next_start,next_end,next_pos,next_max_fid,next_row_num,src_start2,src_end2);
-			}
-		}else if(next_end < src_end){//overlap
-			dest_start = src_start;
-			dest_end = src_end;
-			int rc = cb(qc,start,end,pos,max_fid,row_num,dest_start,dest_end);
-			if(rc == 0){
-				src_start2 = next_start;
-				src_end2 = next_end;
-				handle_block_asc(qc,cb,pStmt,next_start,next_end,next_pos,next_max_fid,next_row_num,src_start2,src_end2);
-			}
+		if(next_start >= src_end || next_end < src_end){//no overlap or overlap
+			int rc = cb(qc,start,end,pos,max_fid,row_num,src_start,src_end);
+			if(rc != 0)
+				return 0;
 		}else{//contain
-			dest_start = src_start;
-			dest_end = next_start;
-			int rc = cb(qc,start,end,pos,max_fid,row_num,dest_start,dest_end);
-			if(rc == 0){
-				dest_start = next_start;
-				dest_end = next_end;
-				rc = cb(qc,next_start,next_end,next_pos,next_max_fid,next_row_num,dest_start,dest_end);
-				if(rc == 0){
-					src_start2 = next_end;
-					src_end2 = src_end;
-					handle_block_asc(qc,cb,pStmt,start,end,pos,max_fid,row_num,src_start2,src_end2);
-				}
-			}
+			int rc = cb(qc,start,end,pos,max_fid,row_num,src_start,next_start);
+			if(rc != 0)
+				return 0;
+			rc = cb(qc,next_start,next_end,next_pos,next_max_fid,next_row_num,next_start,next_end);
+			if(rc != 0)
+				return 0;
+			/* keep the current block, only the remaining range is left */
+			src_start = next_end;
+			continue;
 		}
-	}else{
-		dest_start = src_start;
-		dest_end = src_end;
-		cb(qc,start,end,pos,max_fid,row_num,dest_start,dest_end);
+		start = next_start;
+		end = next_end;
+		pos = next_pos;
+		max_fid = next_max_fid;
+		row_num = next_row_num;
+		src_start = next_start;
+		src_end = next_end;
 	}
-	return 0;
 }
 
 int handle_block_desc(queryContext* qc,selectIndexCallback* cb,sqlite3_stmt *pStmt,long long start,long long end,long long pos,long long max_fid,long long row_num,long long src_start,long long src_end){
-	long long dest_start,dest_end;
-	long long src_start2,src_end2;
-	if(sqlite3_step(pStmt)==SQLITE_ROW){
+	/* Iterative, see handle_block_asc(). */
+	while(1){
+		if(sqlite3_step(pStmt)!=SQLITE_ROW){
+			cb(qc,start,end,pos,max_fid,row_num,src_start,src_end);
+			return 0;
+		}
 		long long next_start,next_end,next_pos,next_max_fid,next_row_num;
 		next_start = sqlite3_column_int64(pStmt,0);
 		next_end = sqlite3_column_int64(pStmt,1);
@@ -538,45 +529,29 @@ int handle_block_desc(queryContext* qc,selectIndexCallback* cb,sqlite3_stmt *pSt
 		next_max_fid = sqlite3_column_int64(pStmt,3);
 		next_row_num = sqlite3_column_int64(pStmt,4);
 
-		if(next_end <= src_start){//no overlap
-			dest_start = src_start;
-			dest_end = src_end;
-			int rc = cb(qc,start,end,pos,max_fid,row_num,dest_start,dest_end);
-			if(rc == 0){
-				src_start2 = next_start;
-				src_end2 = next_end;
-				handle_block_desc(qc,cb,pStmt,next_start,next_end,next_pos,next_max_fid,next_row_num,src_start2,src_end2);
-			}
-		}else if(next_start < src_start){//overlap
-			dest_start = src_start;
-			dest_end = src_end;
-			int rc = cb(qc,start,end,pos,max_fid,row_num,dest_start,dest_end);
-			if(rc == 0){
-				src_start2 = next_start;
-				src_end2 = next_end;
-				handle_block_desc(qc,cb,pStmt,next_start,next_end,next_pos,next_max_fid,next_row_num,src_start2,src_end2);
-			}
+		if(next_end <= src_start || next_start < src_start){//no overlap or overlap
+			int rc = cb(qc,start,end,pos,max_fid,row_num,src_start,src_end);
+			if(rc != 0)
+				return 0;
 		}else{//contain
-			dest_start = next_end;
-			dest_end = src_end;
-			int rc = cb(qc,start,end,pos,max_fid,row_num,dest_start,dest_end);
-			if(rc == 0){
-				dest_start = next_start;
-				dest_end = next_end;
-				rc = cb(qc,next_start,next_end,next_pos,next_max_fid,next_row_num,dest_start,dest_end);
-				if(rc == 0){
-					src_start2 = src_start;
-					src_end2 = next_start;
-					handle_block_desc(qc,cb,pStmt,start,end,pos,max_fid,row_num,src_start2,src_end2);
-				}
-			}
+			int rc = cb(qc,start,end,pos,max_fid,row_num,next_end,src_end);
+			if(rc != 0)
+				return 0;
+			rc = cb(qc,next_start,next_end,next_pos,next_max_fid,next_row_num,next_start,next_end);
+			if(rc != 0)
+				return 0;
+			/* keep the current block, only the remaining range is left */
+			src_end = next_start;
+			continue;
 		}
-	}else{
-		dest_start = src_start;
-		dest_end = src_end;
-		cb(qc,start,end,pos,max_fid,row_num,dest_start,dest_end);
+		start = next_start;
+		end = next_end;
+		pos = next_pos;
+		max_fid = next_max_fid;
+		row_num = next_row_num;
+		src_start = next_start;
+		src_end = next_end;
 	}
-	return 0;
 }
 
 int db_select_tsindex(queryContext* qc,selectIndexCallback* cb){

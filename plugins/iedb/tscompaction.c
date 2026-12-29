@@ -241,7 +241,8 @@ void AvgRemoveContext(void *rulePtr,int subContextpos){
     mcontext->cnt -= scontext->cnt;
 
     if (unlikely(mcontext->isOverflow)){
-    	mcontext->val -= scontext->val / scontext->cnt;
+    	if(scontext->cnt > 0)
+    		mcontext->val -= scontext->val / scontext->cnt;
     }else{
     	mcontext->val -= scontext->val;
     }
@@ -789,7 +790,7 @@ void MaxRemoveContext(void *rulePtr,int subContextpos){
     	for(int i = 0; i < r->subContextLength; i++){
     		if(i == subContextpos)
     			continue;
-    		scontext = (MaxMinContext *)(r->subContext[subContextpos]);
+    		scontext = (MaxMinContext *)(r->subContext[i]);
     		_AssignIfGreater(&mcontext->maxValue, &scontext->maxValue);
     	}
     }
@@ -813,7 +814,7 @@ void MinRemoveContext(void *rulePtr,int subContextpos){
     	for(int i = 0; i < r->subContextLength; i++){
     		if(i == subContextpos)
     			continue;
-    		scontext = (MaxMinContext *)(r->subContext[subContextpos]);
+    		scontext = (MaxMinContext *)(r->subContext[i]);
     		if (scontext->minValue < mcontext->minValue) {
     		    mcontext->minValue = scontext->minValue;
     		}
@@ -842,7 +843,7 @@ void MaxMinRemoveContext(void *rulePtr,int subContextpos){
     	for(int i = 0; i < r->subContextLength; i++){
     		if(i == subContextpos)
     			continue;
-    		scontext = (MaxMinContext *)(r->subContext[subContextpos]);
+    		scontext = (MaxMinContext *)(r->subContext[i]);
     	    if (scontext->maxValue > mcontext->maxValue) {
     	    	mcontext->maxValue = scontext->maxValue;
     	    }
@@ -1120,9 +1121,12 @@ int RMStringLenAggTypeToEnum(const char * aggTypeStr) {
 
 int StringLenAggTypeToEnum(const char *agg_type, size_t len) {
     int result = TS_AGG_INVALID;
-    char agg_type_lower[128];
+    char agg_type_lower[5];
+    if (len < 3 || len > 5) {
+        return TS_AGG_INVALID;
+    }
     for (size_t i = 0; i < len; i++) {
-        agg_type_lower[i] = tolower(agg_type[i]);
+        agg_type_lower[i] = (char)tolower((unsigned char)agg_type[i]);
     }
     if (len == 3) {
         if (strncmp(agg_type_lower, "min", len) == 0 && len == 3) {

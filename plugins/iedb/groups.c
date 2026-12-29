@@ -226,7 +226,7 @@ int db_group_init(void){
 	struct dynsec__group *group, *group_tmp = NULL;
 	HASH_ITER(hh, local_groups, group, group_tmp){
 		char buf[128];
-		snprintf(buf,128,"SELECT rolename,priority FROM group_role INNER JOIN role ON role.id=group_role.rid WHERE group_role.gid=%lld",group->id);
+		snprintf(buf,128,"SELECT rolename,priority FROM group_role INNER JOIN roles ON roles.id=group_role.rid WHERE group_role.gid=%lld",group->id);
 		rc = sqlite3_exec(sqlite3_db, buf, select_group_role_callback, group, &zErrMsg);
 		if( rc != SQLITE_OK ){
 			mosquitto_log_printf(MOSQ_LOG_ERR, "SELECT group_role,SQL error: %s\n", zErrMsg);
@@ -241,23 +241,29 @@ int db_group_init(void){
 }
 
 int db_insert_group(struct dynsec__group* group){
-	char *zErrMsg = 0;
-	int  rc;
-	char sql[128];
-	if(group->text_name == NULL && group->text_description == NULL)
-		snprintf(sql,128,"INSERT INTO groups (id,groupname) VALUES (%lld,%s,%s,%s)",group->id,group->groupname);
-	else if(group->text_name == NULL)
-		snprintf(sql,128,"INSERT INTO groups (id,groupname,text_description) VALUES (%lld,%s,%s,%s)",group->id,group->groupname,group->text_description);
-	else if(group->text_description == NULL)
-		snprintf(sql,128,"INSERT INTO groups (id,groupname,text_name) VALUES (%lld,%s,%s,%s)",group->id,group->groupname,group->text_name);
-	else
-		snprintf(sql,128,"INSERT INTO groups (id,groupname,text_name,text_description) VALUES (%lld,%s,%s,%s)",group->id,group->groupname,group->text_name,group->text_description);
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_group SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+	sqlite3_stmt *stmt = NULL;
+	int rc;
+	rc = sqlite3_prepare_v2(sqlite3_db, "INSERT INTO groups (id,groupname,text_name,text_description) VALUES (?1,?2,?3,?4)", -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_group SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
 	}
-	return rc;
+	sqlite3_bind_int64(stmt, 1, group->id);
+	sqlite3_bind_text(stmt, 2, group->groupname, -1, SQLITE_STATIC);
+	if(group->text_name)
+		sqlite3_bind_text(stmt, 3, group->text_name, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 3);
+	if(group->text_description)
+		sqlite3_bind_text(stmt, 4, group->text_description, -1, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(stmt, 4);
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_insert_group SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 int db_delete_group(struct dynsec__group* group){
@@ -345,17 +351,38 @@ int db_delete_group_role_by_role(unsigned long long rid){
 	return rc;
 }
 int db_set_group(unsigned long long id, char* text_name, char* text_description){
-	char *zErrMsg = 0;
-	int  rc;
+	sqlite3_stmt *stmt = NULL;
 	char sql[256];
-	snprintf(sql,255,"UPDATE groups SET text_name = %s,text_description = %s WHERE id = %lld",text_name,text_description,id);
+	const char *cols[2];
+	const char *vals[2];
+	size_t pos = 0;
+	int rc, i, n = 0;
 
-	rc = sqlite3_exec(sqlite3_db, sql, NULL, NULL, &zErrMsg);
-	if( rc != SQLITE_OK ){
-		mosquitto_log_printf(MOSQ_LOG_ERR, "db_set_groups,SQL error: %s\n", zErrMsg);
-		sqlite3_free(zErrMsg);
+	if(text_name){ cols[n] = "text_name"; vals[n] = text_name; n++; }
+	if(text_description){ cols[n] = "text_description"; vals[n] = text_description; n++; }
+	if(n == 0)
+		return SQLITE_OK;
+
+	pos += (size_t)snprintf(sql + pos, sizeof(sql) - pos, "UPDATE groups SET ");
+	for(i = 0; i < n; i++){
+		pos += (size_t)snprintf(sql + pos, sizeof(sql) - pos, "%s%s = ?%d", i ? ", " : "", cols[i], i + 1);
 	}
-	return rc;
+	snprintf(sql + pos, sizeof(sql) - pos, " WHERE id = ?%d", n + 1);
+
+	rc = sqlite3_prepare_v2(sqlite3_db, sql, -1, &stmt, NULL);
+	if(rc != SQLITE_OK){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_set_group SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+		return rc;
+	}
+	for(i = 0; i < n; i++)
+		sqlite3_bind_text(stmt, i + 1, vals[i], -1, SQLITE_STATIC);
+	sqlite3_bind_int64(stmt, n + 1, id);
+	rc = sqlite3_step(stmt);
+	if(rc != SQLITE_DONE){
+		mosquitto_log_printf(MOSQ_LOG_ERR, "db_set_group SQL error: %s\n", sqlite3_errmsg(sqlite3_db));
+	}
+	sqlite3_finalize(stmt);
+	return (rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 int dynsec_groups__process_add_role(cJSON *j_responses, cJSON *command)
@@ -1122,11 +1149,13 @@ int groupCommand(int argc,char** argv,cJSON** j_responses){
     j_tree = cJSON_CreateObject();
     if (argc < 1) {
     	cJSON_AddStringToObject(j_tree,"error","Unknown sub command");
+        *j_responses = j_tree;
         return 0;
     }
 
     if (argc < 2) {
     	cJSON_AddStringToObject(j_tree,"info","Unknown command content");
+        *j_responses = j_tree;
         return 0;
     }
 
