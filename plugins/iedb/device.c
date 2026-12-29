@@ -2588,19 +2588,20 @@ void tsDiffQuery(char** argv,cJSON *j_devices,timestamp_t period, timestamp_t st
     timestamp_t startSubQueryTime = startQueryTime;
     timestamp_t endSubQueryTime = startSubQueryTime + period;
 
-    getFirstFieldValue(d,pFieldHead,startSubQueryTime,endSubQueryTime,ORDER_ASC);
     while(endSubQueryTime <= endQueryTime){
+    	/* Every period takes its own earliest sample as the period start value
+    	 * (if a sample exists exactly at the period start it is that sample;
+    	 * otherwise the nearest sample within the period is used). No carry
+    	 * over of the previous period's last value. */
+    	getFirstFieldValue(d,pFieldHead,startSubQueryTime,endSubQueryTime,ORDER_ASC);
     	getFirstFieldValue(d,pFieldHead,startSubQueryTime,endSubQueryTime,ORDER_DESC);
 
         cJSON * j_row = NULL;
 		DIFFQFIELD* pFieldHeadTmp = pFieldHead;
 		while(pFieldHeadTmp){
-			if(!pFieldHeadTmp->last_found){
+			if(!pFieldHeadTmp->last_found || !pFieldHeadTmp->first_found){
 				pFieldHeadTmp = pFieldHeadTmp->next;
 				continue;
-			}
-			if(!pFieldHeadTmp->first_found){
-				getFirstFieldValue(d,pFieldHead,startSubQueryTime,endSubQueryTime,ORDER_ASC);
 			}
 			if(j_row == NULL){
 				j_row = cJSON_CreateObject();
@@ -2608,8 +2609,6 @@ void tsDiffQuery(char** argv,cJSON *j_devices,timestamp_t period, timestamp_t st
 				cJSON_AddItemToArray(j_device,j_row);
 			}
 			cJSON_AddNumberToObject(j_row,pFieldHeadTmp->name,pFieldHeadTmp->last_val-pFieldHeadTmp->first_val);
-			pFieldHeadTmp->first_val = pFieldHeadTmp->last_val;
-			pFieldHeadTmp->first_found = 1;
 			pFieldHeadTmp = pFieldHeadTmp->next;
 		}
 

@@ -38,6 +38,7 @@ with open(conf, "w") as f:
             "allow_anonymous true\n"
             "plugin %s/plugins/iedb/iedb.so\n"
             "plugin_opt_iedb_dir /tmp/iedbdata\n"
+            "plugin_opt_iedb_retention_hours 72000\n"
             "listener 8080\n"
             "protocol websockets\n"
             "http_dir /tmp/www\n" % SRC)
@@ -208,6 +209,38 @@ resp = upload_csv(dev, "ts,f1,f2\n")
 if resp.get(dev) == "Upload successfully!":
     fail("empty CSV upload should not report success: %s" % resp)
 ok("empty CSV upload rejected: %s" % resp.get(dev))
+
+# TSDIFFQUERY: each period uses its own earliest sample as the "0点" start value
+# (no sample at 0点 -> nearest sample inside the period); empty periods skipped
+dev = "csv_diff"
+rows_csv = ["ts,f1"]
+for off, val in ((60, 10), (240, 100), (360, 105), (540, 200), (840, 300)):
+    rows_csv.append("%d,%d" % (BASE + off, val))
+resp = upload_csv(dev, "\r\n".join(rows_csv) + "\r\n")
+if resp.get(dev) != "Upload successfully!":
+    fail("upload (%s) unexpected response: %s" % (dev, resp))
+url = "http://127.0.0.1:8080/TSDIFFQUERY/5/%d/%d/%s/f1" % (BASE, BASE + 1200, dev)
+rows = json.loads(urllib.request.urlopen(url, timeout=10).read()).get(dev) or []
+got = [r["f1"] for r in rows]
+if got != [90, 95, 0]:
+    fail("TSDIFFQUERY per-period start value unexpected: %s" % got)
+stamps = [r["timestamp"] for r in rows]
+if stamps != [BASE + 300, BASE + 600, BASE + 900]:
+    fail("TSDIFFQUERY timestamps unexpected: %s" % stamps)
+ok("TSDIFFQUERY uses in-period earliest sample as period start: %s" % got)
+
+# a sample exactly at the period start is used as the start value
+dev = "csv_diff2"
+rows_csv = ["ts,f1"]
+for off, val in ((60, 10), (240, 100), (360, 105), (540, 200), (600, 205), (840, 300)):
+    rows_csv.append("%d,%d" % (BASE + off, val))
+resp = upload_csv(dev, "\r\n".join(rows_csv) + "\r\n")
+url = "http://127.0.0.1:8080/TSDIFFQUERY/5/%d/%d/%s/f1" % (BASE, BASE + 900, dev)
+rows = json.loads(urllib.request.urlopen(url, timeout=10).read()).get(dev) or []
+got = [r["f1"] for r in rows]
+if got != [90, 100, 95]:
+    fail("TSDIFFQUERY with period-start sample unexpected: %s" % got)
+ok("TSDIFFQUERY uses sample at period start when present: %s" % got)
 
 # ---------- 7. cleanup ----------
 broker.terminate()
