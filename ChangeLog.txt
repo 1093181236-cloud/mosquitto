@@ -1,3 +1,12 @@
+2.0.24 - 2026-12-28
+===================
+- CSV上传：支持LF/CRLF/CR行尾，无有效数据时返回parse fail；
+- 修复CSV导入测点时间戳未初始化的问题；
+- TSQUERY/TSREVQUERY：修复数据块时间重叠导致结果乱序，按Timestamp排序后再按COUNT截断（有界收集）；
+- TSQUERY：COUNT/FILTER_FIRST_NONE可位于任意参数位置，忽略空路径段（//）；
+- 恢复遗漏的修复：聚合桶边界对齐、匿名客户端NULL username保护、ARM可移植化；
+
+
 2.0.23 - 2025-09-01
 ===================
 - list tags功能增加分页功能；

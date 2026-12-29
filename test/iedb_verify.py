@@ -15,6 +15,8 @@ The script:
 3. TSAGGQUERY: asserts output Timestamps are aligned to the bucket boundary
    (multiples of 300s) and the averages are exact.
 4. TSRANGEQUERY: asserts accumulated in-range time is exactly 320s.
+5. CSV upload (UPLOAD/tsdata): asserts LF and CRLF CSVs are both inserted
+   and queryable, and that an empty CSV is not reported as a success.
 """
 import subprocess, time, json, hashlib, hmac, urllib.request, os, sys
 
@@ -119,7 +121,95 @@ if got != 320:
     fail("expected in-range time 320s, got %s" % got)
 ok("TSRANGEQUERY in-range time: %ss" % got)
 
-# ---------- 6. cleanup ----------
+# ---------- 6. CSV upload (UPLOAD/tsdata): line-ending agnostic ----------
+def upload_csv(dev, text):
+    boundary = "----iedbverifyboundary"
+    body = ("--%s\r\n"
+            "Content-Disposition: form-data; name=\"content\"; filename=\"d.csv\"\r\n"
+            "Content-Type: text/csv\r\n\r\n"
+            "%s\r\n"
+            "--%s--\r\n" % (boundary, text, boundary)).encode()
+    req = urllib.request.Request("http://127.0.0.1:8080/UPLOAD/tsdata/" + dev,
+                                 data=body, method="POST")
+    req.add_header("Content-Type", "multipart/form-data; boundary=" + boundary)
+    return json.loads(urllib.request.urlopen(req, timeout=10).read())
+
+def csv_rows(eol):
+    lines = ["ts,f1,f2"]
+    for i in range(3):
+        lines.append("%d,%d,kk%d" % (BASE + 700 + i * 10, 1 + i, i))
+    return eol.join(lines) + eol
+
+for tag, eol in (("lf", "\n"), ("crlf", "\r\n")):
+    dev = "csv_" + tag
+    resp = upload_csv(dev, csv_rows(eol))
+    if resp.get(dev) != "Upload successfully!":
+        fail("CSV upload (%s) unexpected response: %s" % (tag, resp))
+    url = "http://127.0.0.1:8080/TSQUERY/%d/%d/%s" % (BASE + 600, BASE + 900, dev)
+    body = json.loads(urllib.request.urlopen(url, timeout=10).read())
+    rows = body.get(dev) or []
+    if len(rows) != 3:
+        fail("CSV upload (%s line endings) returned %d rows, expected 3: %s"
+             % (tag, len(rows), body))
+    if rows[0]["Timestamp"] != BASE + 700 or rows[0]["Fields"].get("f1") != 1:
+        fail("CSV upload (%s) wrong first row: %s" % (tag, rows[0]))
+    ok("CSV upload with %s line endings queryable (%d rows)" % (tag, len(rows)))
+
+# COUNT / FILTER_FIRST_NONE are global options and must work after the device name too
+dev = "csv_lf"
+for suffix in ("COUNT/10", "FILTER_FIRST_NONE"):
+    url = "http://127.0.0.1:8080/TSQUERY/%d/%d/%s/%s" % (BASE + 600, BASE + 900, dev, suffix)
+    body = json.loads(urllib.request.urlopen(url, timeout=10).read())
+    rows = body.get(dev) or []
+    if len(rows) != 3:
+        fail("TSQUERY with trailing %s returned %d rows, expected 3: %s"
+             % (suffix, len(rows), body))
+ok("TSQUERY COUNT/FILTER_FIRST_NONE accepted after device name")
+
+# empty path segments (a double slash, e.g. COUNT/10//device) must be ignored
+url = "http://127.0.0.1:8080/TSQUERY/%d/%d/COUNT/10//%s" % (BASE + 600, BASE + 900, dev)
+body = json.loads(urllib.request.urlopen(url, timeout=10).read())
+rows = body.get(dev) or []
+if len(rows) != 3:
+    fail("TSQUERY with double slash returned %d rows, expected 3: %s" % (len(rows), body))
+ok("TSQUERY tolerates empty path segments (//)")
+
+# overlapping blocks: a realtime block spanning an uploaded CSV row must still
+# come back in timestamp order (COUNT must trim by time, not by block order)
+dev = "csv_overlap"
+for off, val in ((1000, 11), (2000, 22)):
+    payload = json.dumps([{"dn": dev, "time": BASE + off,
+                           "properties": {"f1": val}}])
+    r = subprocess.run([pub, "-h", "127.0.0.1", "-i", clientid,
+                        "-u", username, "-P", password,
+                        "-t", "/edge/property/gw001/post", "-m", payload],
+                       env=env, capture_output=True, timeout=10)
+    if r.returncode != 0:
+        fail("publish %s failed: %s" % (dev, r.stderr.decode(errors="replace")))
+    time.sleep(0.1)
+resp = upload_csv(dev, "ts,f1\n%d,15\n" % (BASE + 1500))
+if resp.get(dev) != "Upload successfully!":
+    fail("upload (%s) unexpected response: %s" % (dev, resp))
+url = "http://127.0.0.1:8080/TSQUERY/%d/%d/%s" % (BASE + 900, BASE + 2100, dev)
+rows = json.loads(urllib.request.urlopen(url, timeout=10).read()).get(dev) or []
+got = [row["Timestamp"] for row in rows]
+if got != [BASE + 1000, BASE + 1500, BASE + 2000]:
+    fail("overlapping-block TSQUERY wrong order: %s" % got)
+url = "http://127.0.0.1:8080/TSREVQUERY/%d/%d/%s" % (BASE + 2100, BASE + 900, dev)
+rows = json.loads(urllib.request.urlopen(url, timeout=10).read()).get(dev) or []
+got = [row["Timestamp"] for row in rows]
+if got != [BASE + 2000, BASE + 1500, BASE + 1000]:
+    fail("overlapping-block TSREVQUERY wrong order: %s" % got)
+ok("TSQUERY/TSREVQUERY merge overlapping blocks in timestamp order")
+
+# a CSV with no data rows must not report success
+dev = "csv_empty"
+resp = upload_csv(dev, "ts,f1,f2\n")
+if resp.get(dev) == "Upload successfully!":
+    fail("empty CSV upload should not report success: %s" % resp)
+ok("empty CSV upload rejected: %s" % resp.get(dev))
+
+# ---------- 7. cleanup ----------
 broker.terminate()
 broker.wait(timeout=5)
 print("ALL_VERIFICATIONS_PASSED")

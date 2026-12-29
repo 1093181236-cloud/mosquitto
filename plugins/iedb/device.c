@@ -763,6 +763,8 @@ long long replyFieldsQuery(cJSON *j_row,timestamp_t curTimestamp,QFIELD* pFieldH
 	return field_len;
 }
 
+static void tsQuerySortRows(cJSON *j_device,size_t count,ORDER_TYPE order);
+
 size_t queryCahce(queryContext* qc,timestamp_t* curTimestamps,size_t curTotalSamples, long long dest_start,long long dest_end){//2018-06-01 08:00:00.000
 	int start,end,step;
 	if(qc->otype == ORDER_ASC){
@@ -809,6 +811,13 @@ size_t queryCahce(queryContext* qc,timestamp_t* curTimestamps,size_t curTotalSam
 				cJSON_Delete(j_row);
 			}
 
+		}
+
+		/* Bounded top-N collection: rows may arrive out of order (overlapping
+		 * blocks), so keep only the best trim_count rows seen so far. */
+		if(qc->trim_count > 0 && qc->samplelen > qc->trim_count*2 + 64){
+			tsQuerySortRows(qc->j_device,qc->trim_count,qc->otype);
+			qc->samplelen = qc->trim_count;
 		}
 
 		if(qc->count != 0 && qc->samplelen >= qc->count)
@@ -955,6 +964,46 @@ void deviceReplyWithRange(queryContext* qc){
  *   The "(" prefix means an open (exclusive) range, so TSRANGE  (1-0 (2-0
  *   will match anything from 1-1 and 1-UINT64_MAX.
  */
+static int tsQueryRowCmpAsc(const void *a,const void *b){
+	const cJSON *ra = *(const cJSON * const *)a;
+	const cJSON *rb = *(const cJSON * const *)b;
+	const cJSON *ta = cJSON_GetObjectItem(ra,"Timestamp");
+	const cJSON *tb = cJSON_GetObjectItem(rb,"Timestamp");
+	double va = (ta && cJSON_IsNumber(ta)) ? ta->valuedouble : 0;
+	double vb = (tb && cJSON_IsNumber(tb)) ? tb->valuedouble : 0;
+	if(va < vb) return -1;
+	if(va > vb) return 1;
+	return 0;
+}
+
+static int tsQueryRowCmpDesc(const void *a,const void *b){
+	return tsQueryRowCmpAsc(b,a);
+}
+
+/* Blocks may overlap in time (e.g. a CSV import placed inside the time range
+ * of a realtime block), so rows coming from different blocks are not
+ * necessarily in chronological order. Sort the merged rows by Timestamp and
+ * apply COUNT after sorting so trimming keeps the right rows. */
+static void tsQuerySortRows(cJSON *j_device,size_t count,ORDER_TYPE order){
+	int n = cJSON_GetArraySize(j_device);
+	if(n > 1){
+		cJSON **rows = mosquitto_malloc(sizeof(cJSON *)*n);
+		if(rows != NULL){
+			for(int i = 0; i < n; i++)
+				rows[i] = cJSON_DetachItemFromArray(j_device,0);
+			qsort(rows,n,sizeof(cJSON *),order == ORDER_DESC ? tsQueryRowCmpDesc : tsQueryRowCmpAsc);
+			for(int i = 0; i < n; i++)
+				cJSON_AddItemToArray(j_device,rows[i]);
+			mosquitto_free(rows);
+		}
+	}
+	if(count > 0){
+		while(cJSON_GetArraySize(j_device) > (int)count){
+			cJSON_DeleteItemFromArray(j_device,cJSON_GetArraySize(j_device)-1);
+		}
+	}
+}
+
 void tsQuery(char** argv,cJSON *j_device,timestamp_t startQueryTime,timestamp_t endQueryTime,size_t count, ORDER_TYPE order,QUERY_TYPE qtype,int device_id,int last_field_id) {
     device* d = raxFind(devices,(unsigned char*)argv[device_id],strlen(argv[device_id]));
     if(d == raxNotFound){
@@ -1054,13 +1103,20 @@ void tsQuery(char** argv,cJSON *j_device,timestamp_t startQueryTime,timestamp_t 
         	}
         }
     }
+	/* For non-aggregate queries COUNT is applied after sorting by Timestamp,
+	 * so collect all matching rows first. */
+	size_t qc_count = count;
+	if(qtype != QUERY_AGG && count > 0)
+		qc_count = 0;
+
 	queryContext qc = {
 	        .j_device = j_device,
 	        .d = d,
 			.startQueryTime = startQueryTime,
 			.endQueryTime = endQueryTime,
 			.pFieldHead = pFieldHead,
-	        .count = count,
+	        .count = qc_count,
+	        .trim_count = (qtype != QUERY_AGG) ? count : 0,
 			.otype = order,
 			.qtype = qtype,
 			.input = NULL,
@@ -1070,6 +1126,10 @@ void tsQuery(char** argv,cJSON *j_device,timestamp_t startQueryTime,timestamp_t 
 			.samplelen = 0
 	    };
     deviceReplyWithRange(&qc);
+
+    if(qtype != QUERY_AGG){
+    	tsQuerySortRows(j_device,count,order);
+    }
 
 err:
 	while(pFieldHead){
@@ -1105,52 +1165,76 @@ int tsQueryGenericCommand(cJSON** j_responses,int argc,char** argv, ORDER_TYPE o
     startQueryTime *= 1000;
     endQueryTime *= 1000;
 
+	/* Pull out the global options COUNT <n> and FILTER_FIRST_NONE first so
+	 * they can appear anywhere in the argument list (including after a
+	 * device name). The remaining arguments are grouped per device as
+	 * [d1 f1 f2 ...] [DEVICE d2 ...]. */
+	char** qargv = mosquitto_malloc(sizeof(char*)*argc);
+	if(qargv == NULL){
+		return HTTP_STATUS_INTERNAL_SERVER_ERROR;
+	}
+	int qargc = 2;
+	qargv[0] = argv[0];
+	qargv[1] = argv[1];
+	for(int k = 2; k < argc; k++){
+		int additional = argc-k-1;
+		if (strcasecmp(argv[k],"FILTER_FIRST_NONE") == 0 && qtype == QUERY_NORMAL){
+			qtype = QUERY_NORMAL_FILTER_FIRST_NONE;
+		}else if (strcasecmp(argv[k],"COUNT") == 0 && additional >= 1) {
+			long long count_value;
+			if (getLongLong(argv[k+1],&count_value)!= C_OK){
+				mosquitto_free(qargv);
+				return HTTP_STATUS_BAD_REQUEST;
+			}
+			if (count_value < 0)
+				count = 0;
+			else
+				count = (size_t)count_value;
+			k++;
+		}else{
+			qargv[qargc++] = argv[k];
+		}
+	}
+
 	cJSON *j_devices, *j_device;
 
 	j_devices = cJSON_CreateObject();
-	if(j_devices == NULL) return HTTP_STATUS_INTERNAL_SERVER_ERROR;
+	if(j_devices == NULL){
+		mosquitto_free(qargv);
+		return HTTP_STATUS_INTERNAL_SERVER_ERROR;
+	}
 
     int device_id = 2;
     int j = 2;
-    while(j < argc){
-    	int additional = argc-j-1;
-    	if (strcasecmp(argv[j],"DEVICE") == 0){
-    		j_device = cJSON_CreateArray();
-    		if(j_device == NULL){
-    			cJSON_Delete(j_devices);
-    			return HTTP_STATUS_INTERNAL_SERVER_ERROR;
+    while(j < qargc){
+    	if (strcasecmp(qargv[j],"DEVICE") == 0){
+    		if(device_id < j){
+    			j_device = cJSON_CreateArray();
+    			if(j_device == NULL){
+    				cJSON_Delete(j_devices);
+    				mosquitto_free(qargv);
+    				return HTTP_STATUS_INTERNAL_SERVER_ERROR;
+    			}
+    			cJSON_AddItemToObject(j_devices,qargv[device_id], j_device);
+
+    			tsQuery(qargv,j_device,startQueryTime, endQueryTime,count,order,qtype,device_id,j-1);
     		}
-    		cJSON_AddItemToObject(j_devices,argv[device_id], j_device);
-
-    		tsQuery(argv,j_device,startQueryTime, endQueryTime,count,order,qtype,device_id,j-1);
     		device_id = ++j;
-    	}else if (strcasecmp(argv[j],"FILTER_FIRST_NONE") == 0 && qtype == QUERY_NORMAL){
-			qtype = QUERY_NORMAL_FILTER_FIRST_NONE;
-			device_id = j+1;
-		}else if (strcasecmp(argv[j],"COUNT") == 0 && additional >= 1) {
-        	long long count_value;
-            if (getLongLong(argv[j+1],&count_value)!= C_OK)
-            	return HTTP_STATUS_BAD_REQUEST;
-            if (count_value < 0)
-            	count = 0;
-            else
-            	count = (size_t)count_value;
-            j++;
-            device_id = j+1;
-        }
-
+    	}
     	j++;
     }
-    if(device_id < argc){
+    if(device_id < qargc){
 		j_device = cJSON_CreateArray();
 		if(j_device == NULL){
 			cJSON_Delete(j_devices);
+			mosquitto_free(qargv);
 			return HTTP_STATUS_INTERNAL_SERVER_ERROR;
 		}
-		cJSON_AddItemToObject(j_devices,argv[device_id], j_device);
-    	tsQuery(argv,j_device,startQueryTime, endQueryTime,count,order,qtype,device_id,j-1);
+		cJSON_AddItemToObject(j_devices,qargv[device_id], j_device);
+    	tsQuery(qargv,j_device,startQueryTime, endQueryTime,count,order,qtype,device_id,qargc-1);
     }
 
+    mosquitto_free(qargv);
     *j_responses = j_devices;
     return 0;
 }
@@ -2605,8 +2689,27 @@ const char *fast_double_parser_c_parse_number(const char *p, double *outDouble){
 	return eptr;
 }
 
+/* Terminate the current line at its first line terminator and return the
+ * start of the following line, or NULL when this was the last line.
+ * Accepts "\r\n", "\n" and "\r" line endings. */
+static char* csv_next_line(char* line){
+	char* p = line;
+	while(*p != '\0' && *p != '\r' && *p != '\n')
+		p++;
+	if(*p == '\r' && p[1] == '\n'){
+		*p = 0;
+		return p + 2;
+	}
+	if(*p != '\0'){
+		*p = 0;
+		return p + 1;
+	}
+	return NULL;
+}
+
 int parseTsdata(device* d,char* uplpad_buf){
 	timestamp_t lastTimestamp = 0;
+	int parsed_rows = 0;
 	deviceSaveToDisk(d);
 	d->curTimestampPos = -1;
 	if(d->lastTimestamp > 0){
@@ -2614,12 +2717,8 @@ int parseTsdata(device* d,char* uplpad_buf){
 		d->lastTimestamp = 0;
 	}
 
-	size_t buf_len = strlen(uplpad_buf);
 	char* start = uplpad_buf;
-	char* end = strchr(start,'\r');
-	if(end){
-		*end = 0;
-	}
+	char* next = csv_next_line(start);
 
 	int fields_num = 0;
 	char* tmp;
@@ -2648,18 +2747,15 @@ int parseTsdata(device* d,char* uplpad_buf){
 		field_start = field_end+1;
 	}
 
-	while(1){
-		start = end + 2;
-		if(start-uplpad_buf > buf_len-1)
-			break;
-		end = strchr(start,'\r');
-		if(end){
-			*end = 0;
-		}
+	while(next != NULL){
+		start = next;
+		next = csv_next_line(start);
+		if(*start == '\0')
+			continue;
 
 		int rowId;
 		int i = 0;
-		char* ts;
+		unsigned long long ts = 0;
 		char* field_start = start;
 		while(1){
 			field *f;
@@ -2669,7 +2765,6 @@ int parseTsdata(device* d,char* uplpad_buf){
 			}
 
 			if(i == 0){
-			    unsigned long long ts;
 			    if (string2ull(field_start,&ts) == 0)
 			    	break;
 			    ts *= 1000;
@@ -2687,6 +2782,7 @@ int parseTsdata(device* d,char* uplpad_buf){
 
 			    d->timestamps[rowId] = ts;
 			    d->lastTimestamp = ts;
+			    parsed_rows++;
 			}else{
 				char* fvalue = field_start;
 				if(!all_fields[i]){
@@ -2830,6 +2926,8 @@ int parseTsdata(device* d,char* uplpad_buf){
 
 	mosquitto_free(all_fields);
 	mosquitto_free(all_names);
+	if(parsed_rows == 0)
+		return C_ERR;
 	return 0;
 }
 

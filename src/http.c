@@ -490,6 +490,9 @@ int run_url(const char *uri,const char *body,cJSON** j_responses){
 			p = next + 1;
 		}
 
+		/* ignore empty path segments (e.g. a double slash) */
+		if(arg_len == 0)
+			continue;
 		/* record argument */
 		size_t param_len;
 		char* param = decode_uri(arg, arg_len, &param_len, 1);

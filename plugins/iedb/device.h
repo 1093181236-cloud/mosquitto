@@ -145,6 +145,7 @@ typedef struct _queryContext{
 	void* pFieldHead;
 	size_t count;
 	size_t samplelen;
+	size_t trim_count;	/* >0: keep only the best trim_count rows while collecting */
 	ORDER_TYPE otype;
 	QUERY_TYPE qtype;
 	timestamp_t* timestamp_output;
