@@ -2542,12 +2542,14 @@ void tsDiffQuery(char** argv,cJSON *j_devices,timestamp_t period, timestamp_t st
 					f->type != FIELD_TYPE_FLOAT){
         		continue;
         	}
-        	//char* fname = mosquitto_calloc(1,ri.key_len+1);
-        	//memcpy(fname,ri.key,ri.key_len);
+        	/* ri.key points into the rax iterator buffer and is overwritten
+        	 * by the next raxNext(); keep an own copy of the field name. */
+        	char* fname = mosquitto_calloc(1,ri.key_len+1);
+        	memcpy(fname,ri.key,ri.key_len);
 
         	DIFFQFIELD* pFieldTemp = mosquitto_calloc(1,sizeof(DIFFQFIELD));
     		pFieldTemp->pField = f;
-    		pFieldTemp->name = ri.key;
+    		pFieldTemp->name = fname;
     		if(pFieldHead == NULL){
     			pFieldHead = pFieldTemp;
     		}else{
@@ -2619,6 +2621,8 @@ void tsDiffQuery(char** argv,cJSON *j_devices,timestamp_t period, timestamp_t st
 	while(pFieldHead){
 		DIFFQFIELD* curField = pFieldHead;
 		pFieldHead = pFieldHead->next;
+		if(device_id >= last_field_id)
+			mosquitto_free(curField->name);
 		mosquitto_free(curField);
 	}
 }

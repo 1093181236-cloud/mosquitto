@@ -242,6 +242,17 @@ if got != [90, 100, 95]:
     fail("TSDIFFQUERY with period-start sample unexpected: %s" % got)
 ok("TSDIFFQUERY uses sample at period start when present: %s" % got)
 
+# TSDIFFQUERY all-fields form (no field names given): each field must keep its own name
+dev = "csv_diff_all"
+resp = upload_csv(dev, "ts,f1,f2\n%d,5,7\n%d,9,1\n" % (BASE, BASE + 300))
+if resp.get(dev) != "Upload successfully!":
+    fail("upload (%s) unexpected response: %s" % (dev, resp))
+url = "http://127.0.0.1:8080/TSDIFFQUERY/5/%d/%d/%s" % (BASE, BASE + 300, dev)
+rows = json.loads(urllib.request.urlopen(url, timeout=10).read()).get(dev) or []
+if not rows or rows[0].get("f1") != 4 or rows[0].get("f2") != -6:
+    fail("TSDIFFQUERY all-fields form field names wrong: %s" % rows)
+ok("TSDIFFQUERY all-fields form keeps distinct field names: %s" % rows[0])
+
 # ---------- 7. cleanup ----------
 broker.terminate()
 broker.wait(timeout=5)
